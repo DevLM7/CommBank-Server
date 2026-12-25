@@ -1,0 +1,73 @@
+name: Validate goal icon API
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          path: baseline
+      - uses: actions/checkout@v4
+        with:
+          repository: fencer-so/commbank-program
+          ref: master
+          path: seed
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '6.0.x'
+      - name: Seed isolated MongoDB
+        run: |
+          docker run -d --name forage-mongo -p 27017:27017 mongo:6.0
+          for i in $(seq 1 30); do
+            if docker exec forage-mongo mongosh --quiet --eval 'db.runCommand({ping:1}).ok' | grep -q 1; then break; fi
+            sleep 2
+          done
+          for seedfile in seed/data/*.json; do
+            collection=$(basename "$seedfile" .json)
+            docker exec -i forage-mongo mongoimport --db CommBank --collection "$collection" --jsonArray < "$seedfile"
+          done
+      - name: Verify actual API responses
+        shell: bash
+        run: |
+          set -euo pipefail
+          id=62a3f587102e921da1253d32
+          url="http://localhost:5203/api/Goal/$id"
+          mkdir -p results
+          for project in baseline/CommBank-Server CommBank-Server; do
+            printf '%s' '{"ConnectionStrings":{"CommBank":"mongodb://localhost:27017"}}' > "$project/Secrets.json"
+            dotnet build "$project/CommBank.csproj" --nologo
+          done
+          start_server() {
+            local project="$1"
+            (cd "$project" && exec dotnet bin/Debug/net6.0/CommBank-Server.dll --urls http://localhost:5203) > server.log 2>&1 &
+            pid=$!
+            for i in $(seq 1 40); do
+              if curl --fail --silent "$url" > /dev/null; then return; fi
+              sleep 2
+            done
+            cat server.log
+            return 1
+          }
+          start_server baseline/CommBank-Server
+          curl --fail --silent "$url" > results/before.json
+          jq -e 'has("icon") | not' results/before.json
+          kill "$pid"
+          wait "$pid" || true
+          start_server CommBank-Server
+          jq '. + {"icon":"🤺"}' results/before.json > results/request.json
+          curl --fail --silent -X PUT -H 'Content-Type: application/json' --data-binary @results/request.json "$url"
+          curl --fail --silent "$url" > results/after.json
+          jq -e '.icon == "🤺"' results/after.json
+          echo 'Verified server response:'
+          cat results/after.json
+          kill "$pid"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: goal-icon-responses
+          path: results/
